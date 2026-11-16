@@ -57,12 +57,13 @@ Here the mistake is invisible instead, which is the case for refusing.)
 | `crypto.randomUUID()`                   | a v4 UUID, exactly as the web platform's | none           |
 | `crypto.randomToken(bytes?, encoding?)` | an unguessable token, 16–64 bytes        | none           |
 | `crypto.constantTimeEqual(a, b)`        | equal, without saying where they differ  | none           |
+| `crypto.hash(data, options?)`           | the SHA-256 or SHA-512 digest of a token | none           |
 | `crypto.secretEquals(name, candidate)`  | does this match the stored secret        | `read_secrets` |
 | `crypto.hmacVerify({...})`              | did this key sign these bytes            | `read_secrets` |
 
-The split is the point. Randomness is not authority, and comparing two strings
-the caller already holds reveals nothing it did not have — so model-authored
-code inside `sandbox.run` may use the first three, and should, because the
+The split is the point. Randomness is not authority, and comparing or hashing
+strings the caller already holds reveals nothing it did not have — so
+model-authored code inside `sandbox.run` may use the first four, and should, because the
 alternative is that it writes the comparison itself. The two that resolve a
 secret take the gate `fetch` puts on `{{secret:...}}`, and for the same reason:
 a narrowed execution that may not reach the account's credentials must not
@@ -99,6 +100,22 @@ The implementation is pinned against RFC 4231 and RFC 2202 rather than against
 its own output, because an HMAC that agrees with itself verifies everything and
 protects nothing.
 
+## Storing a token as its digest
+
+A token a script hands out (an API key for an agent, a one-time link) has to be
+recognised when it comes back, and a table that keeps it as written is a table
+of working credentials for whoever reads it. `crypto.hash` lets the script keep
+the digest instead and look a presented token up by it.
+
+That is sound because a token from `randomToken` has at least 128 bits to
+guess: nobody recovers it from its digest. It is not sound for a password a
+person chose, which a fast digest lets anyone guess offline, so `hash` is not
+a password store, and the engine's own accounts do not use it.
+
+`sha256` by default, or `sha512`. `sha1` is refused here: it is in
+`hmacVerify` only to check old webhooks, and a digest a script stores is
+something new. The input is the string's UTF-8 bytes.
+
 ## What is deliberately absent
 
 **Signing.** Verification answers a question about something that arrived;
@@ -111,11 +128,6 @@ then than it is now.
 **Stripping the scheme prefix.** GitHub sends `sha256=…` and Slack sends
 `v0=…`; the caller strips it. Only the sender's documentation says what the
 prefix is, so an engine that guessed would be wrong for the next sender.
-
-**A general hashing API.** `crypto.hash(...)` would be the obvious neighbour
-and is not here, because nothing has needed it: digests inside the engine are
-computed by Postgres (`asset_blobs`) or by `git_sync` for blob ids, and neither
-is a script's business.
 
 ## The rule this follows
 

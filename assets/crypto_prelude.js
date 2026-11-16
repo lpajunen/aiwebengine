@@ -32,6 +32,18 @@
       );
     },
 
+    hash: function (data, options) {
+      if (typeof data !== "string") {
+        throw new Error("crypto.hash: expects a string");
+      }
+      var opts = options || {};
+      return host.hash(
+        data,
+        opts.algorithm || "sha256",
+        opts.encoding || "hex",
+      );
+    },
+
     secretEquals: function (secretName, candidate) {
       return host.secretEquals(
         String(secretName == null ? "" : secretName),

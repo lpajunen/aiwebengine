@@ -24,6 +24,10 @@
 //! - **The randomness is the engine's.** A webhook secret somebody typed is a
 //!   webhook secret somebody can guess.
 //!
+//! [`hash`] is the one calculation here that involves no secret: a digest a
+//! script stores in place of a token it handed out, so a leaked table holds
+//! nothing that can be presented back.
+//!
 //! There is deliberately no signing half. Verification answers a question
 //! about something that arrived; signing produces a credential, and the
 //! outbound cases the engine has (a bearer token, a key in a path) are already
@@ -212,6 +216,45 @@ pub fn verify_hmac(
 /// note about signing in this module's documentation.
 pub fn hmac_encoded(digest: Digest, key: &[u8], message: &[u8], encoding: Encoding) -> String {
     encoding.encode(&mac(digest, key, message))
+}
+
+/// The digests [`hash`] offers. `Sha1` verifies old webhooks and is not a
+/// choice for anything new, so a digest a script stores cannot be one.
+pub const HASH_DIGESTS: [Digest; 2] = [Digest::Sha256, Digest::Sha512];
+
+/// Why a value could not be hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HashRefusal {
+    NotForNewUse(Digest),
+}
+
+impl std::fmt::Display for HashRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HashRefusal::NotForNewUse(digest) => write!(
+                f,
+                "{} is only for verifying old webhook signatures; use sha256",
+                digest.as_str()
+            ),
+        }
+    }
+}
+
+/// The digest of `data`, written in `encoding`.
+///
+/// For a token a script hands out and must recognise later: store this, look
+/// the presented token up by its digest, and a leaked table holds nothing that
+/// can be presented back. That is sound only because a token from
+/// [`random_token`] has at least 128 bits to guess; a fast digest of a
+/// password a person chose is guessed offline in hours.
+pub fn hash(digest: Digest, data: &[u8], encoding: Encoding) -> Result<String, HashRefusal> {
+    use sha2::Digest as _;
+    let bytes = match digest {
+        Digest::Sha1 => return Err(HashRefusal::NotForNewUse(digest)),
+        Digest::Sha256 => Sha256::digest(data).to_vec(),
+        Digest::Sha512 => Sha512::digest(data).to_vec(),
+    };
+    Ok(encoding.encode(&bytes))
 }
 
 /// Why a token could not be minted.
@@ -428,6 +471,51 @@ mod tests {
         assert_eq!(Digest::parse("md5"), None);
         assert_eq!(Digest::parse("sha-256"), None);
         assert_eq!(Encoding::parse("base64url"), None);
+    }
+
+    /// Pinned against FIPS 180-2's examples, not against its own output.
+    #[test]
+    fn a_hash_matches_the_published_vectors() {
+        let cases: [(Digest, &[u8], &str); 3] = [
+            (
+                Digest::Sha256,
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                Digest::Sha256,
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                Digest::Sha512,
+                b"abc",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+                 2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            ),
+        ];
+        for (digest, data, expected) in cases {
+            assert_eq!(
+                hash(digest, data, Encoding::Hex),
+                Ok(expected.to_string()),
+                "{} of {:?}",
+                digest.as_str(),
+                data
+            );
+        }
+        assert_eq!(
+            hash(Digest::Sha256, b"abc", Encoding::Base64),
+            Ok("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=".to_string())
+        );
+    }
+
+    #[test]
+    fn sha1_is_refused_for_a_hash() {
+        assert_eq!(
+            hash(Digest::Sha1, b"abc", Encoding::Hex),
+            Err(HashRefusal::NotForNewUse(Digest::Sha1))
+        );
+        assert!(!HASH_DIGESTS.contains(&Digest::Sha1));
     }
 
     /// A token is the length that was asked for and is not the same twice.

@@ -37,7 +37,7 @@ the `aiwebengine-dev` repository.
 | [Transactions](TRANSACTIONS.md)                            | `database.transaction(fn)`                                   |
 | [Work that outlives the request](SCRIPT_TASKS.md)          | Script and personal tasks                                    |
 | [Concurrent fetches](FETCH_CONCURRENCY.md)                 | `fetchAll`, `fetchStream`, and the per-script limits on both |
-| [Verifying webhooks](SCRIPT_CRYPTO.md)                     | `crypto` with keys the script never holds                    |
+| [Verifying webhooks](SCRIPT_CRYPTO.md)                     | `crypto` with keys the script never holds; token digests     |
 | [Calling MCP servers](MCP_CLIENT.md)                       | `McpClient`: tools on another MCP server                     |
 | [Using another script's tools](SCRIPT_TOOLS.md)            | `tools`: this engine's script tools, as the caller           |
 | [Asking the person mid-tool](MCP_ELICITATION.md)           | `mcp.ask` and elicitation                                    |

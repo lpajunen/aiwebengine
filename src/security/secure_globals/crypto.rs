@@ -34,9 +34,9 @@ impl SecureGlobalContext {
     ///
     /// Two halves, gated differently, because they are different grants:
     ///
-    /// - `randomUUID`, `randomToken` and `constantTimeEqual` take no
-    ///   capability. Randomness is not authority and a comparison of two
-    ///   strings the caller already holds reveals nothing it did not have.
+    /// - `randomUUID`, `randomToken`, `constantTimeEqual` and `hash` take no
+    ///   capability. Randomness is not authority, and a comparison or a digest
+    ///   of strings the caller already holds reveals nothing it did not have.
     ///   Model-authored code inside `sandbox.run` may use them, and should:
     ///   the alternative is that it writes the comparison itself.
     ///
@@ -102,6 +102,36 @@ impl SecureGlobalContext {
         let constant_time_equal = Function::new(ctx.clone(), |a: String, b: String| -> bool {
             crypto::constant_time_eq(a.as_bytes(), b.as_bytes())
         })?;
+
+        let hash = Function::new(
+            ctx.clone(),
+            |data: String, algorithm: String, encoding: String| -> JsResult<String> {
+                let offered: Vec<&str> = crypto::HASH_DIGESTS.iter().map(|d| d.as_str()).collect();
+                let Some(digest) = crypto::Digest::parse(&algorithm) else {
+                    return Err(unknown_name_error(
+                        "crypto.hash",
+                        "algorithm",
+                        &algorithm,
+                        &offered,
+                    ));
+                };
+                let Some(encoding) = crypto::Encoding::parse(&encoding) else {
+                    return Err(unknown_name_error(
+                        "crypto.hash",
+                        "encoding",
+                        &encoding,
+                        &["hex", "base64"],
+                    ));
+                };
+                crypto::hash(digest, data.as_bytes(), encoding).map_err(|refusal| {
+                    rquickjs::Error::new_from_js_message(
+                        "crypto.hash",
+                        "range_error",
+                        &format!("crypto.hash: {}", refusal),
+                    )
+                })
+            },
+        )?;
 
         let user_ctx_secret_equals = self.user_context.clone();
         let uri_secret_equals = script_uri.to_string();
@@ -192,6 +222,7 @@ impl SecureGlobalContext {
         host.set("randomUUID", random_uuid)?;
         host.set("randomToken", random_token)?;
         host.set("constantTimeEqual", constant_time_equal)?;
+        host.set("hash", hash)?;
         host.set("secretEquals", secret_equals)?;
         host.set("hmacVerify", hmac_verify)?;
         global.set("__hostCrypto", host)?;

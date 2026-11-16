@@ -260,6 +260,61 @@ async fn a_token_is_long_enough_or_it_is_refused() {
     );
 }
 
+/// A token is stored as its digest and recognised by it, with no capability:
+/// a digest of a string the caller holds is not authority, so model-authored
+/// code inside `sandbox.run` may compute one too. SHA-1 and a non-string are
+/// refused rather than hashed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_needs_no_capability_and_refuses_sha1() {
+    let _guard = test_mutex().lock().await;
+    setup_env().await;
+
+    let out = value(
+        "test://crypto/hash",
+        r#"
+        function refusal(fn) {
+            try { fn(); return "not refused"; }
+            catch (e) { return String((e && e.message) || e); }
+        }
+        const run = sandbox.run(`crypto.hash("abc")`, { capabilities: ["read_assets"] });
+        ({
+            hex: crypto.hash("abc"),
+            sha512: crypto.hash("abc", { algorithm: "sha512" }).length,
+            base64: crypto.hash("abc", { encoding: "base64" }),
+            utf8: crypto.hash("ä") === crypto.hash("ä"),
+            sandboxed: run.value,
+            sandboxError: run.error,
+            sha1: refusal(function () { return crypto.hash("abc", { algorithm: "sha1" }); }),
+            md5: refusal(function () { return crypto.hash("abc", { algorithm: "md5" }); }),
+            notString: refusal(function () { return crypto.hash(42); }),
+        })
+        "#,
+    )
+    .await;
+
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(out["hex"], json!(abc));
+    assert_eq!(out["sha512"], json!(128), "64 bytes as hex");
+    assert_eq!(
+        out["base64"],
+        json!("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")
+    );
+    assert_eq!(out["utf8"], json!(true));
+    assert_eq!(
+        out["sandboxError"],
+        Value::Null,
+        "the sub-execution should run"
+    );
+    assert_eq!(out["sandboxed"], json!(abc), "a digest needs no capability");
+    for (case, needle) in [("sha1", "sha256"), ("md5", "md5"), ("notString", "string")] {
+        assert!(
+            out[case].as_str().unwrap_or_default().contains(needle),
+            "{case} should be refused naming {needle}: {}",
+            out[case]
+        );
+    }
+}
+
 /// An algorithm the engine does not implement is refused rather than defaulted
 /// to one it does. Verifying with the wrong algorithm answers `false` for
 /// every delivery, which reads as an attack rather than as a typo.

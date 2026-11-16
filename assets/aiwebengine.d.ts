@@ -2968,6 +2968,27 @@ interface Crypto {
   constantTimeEqual(a: string, b: string): boolean;
 
   /**
+   * The digest of `data` (its UTF-8 bytes), as hex unless asked otherwise.
+   *
+   * For a token you hand out and must recognise later: store its digest, look
+   * a presented token up by the digest, and a leaked table holds nothing that
+   * can be presented back. Sound for a token from {@link Crypto.randomToken};
+   * not for a password a person chose, which a fast digest lets anyone guess
+   * offline.
+   *
+   * @example Storing an API token
+   * ```ts
+   * const token = crypto.randomToken();
+   * database.insert("tokens", { digest: crypto.hash(token), user_id: userId });
+   * // Show `token` once. Later:
+   * const [row] = database.query("tokens", {
+   *   where: { digest: crypto.hash(presented) },
+   * });
+   * ```
+   */
+  hash(data: string, options?: HashOptions): string;
+
+  /**
    * Whether `candidate` equals the secret stored under `secretName`, compared
    * in constant time.
    *
@@ -2995,6 +3016,14 @@ interface Crypto {
    * Requires the `read_secrets` capability.
    */
   hmacVerify(options: HmacVerifyOptions): boolean;
+}
+
+interface HashOptions {
+  /** Defaults to `"sha256"`. `"sha1"` is refused: it is not for new use. */
+  algorithm?: "sha256" | "sha512";
+
+  /** Defaults to `"hex"`. */
+  encoding?: "hex" | "base64";
 }
 
 interface HmacVerifyOptions {
