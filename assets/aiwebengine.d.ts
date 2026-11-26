@@ -466,6 +466,30 @@ interface HandlerRouteSpec extends RouteDocs {
   parameters?: unknown[];
   /** OpenAPI requestBody object. */
   requestBody?: Record<string, unknown>;
+  /**
+   * For software a person connected, calling with a bearer token rather than
+   * a session: the channel its sender is linked on.
+   *
+   * The engine checks `Authorization: Bearer <token>` before the handler
+   * runs: `crypto.hash(token)` must be an identity linked on this channel of
+   * this script (`personalTasks.inviteLink`), and the person it is linked to
+   * must have a live grant. The handler then runs as that person with what
+   * the grant reaches, as their delegated task would; anything else is
+   * answered 401 without running it. A session on the request is ignored.
+   * Each link has a budget of its own (429 with `Retry-After`).
+   *
+   * ```ts
+   * routeRegistry.registerRoute("/api/cards", {
+   *   handler: "postCards", method: "POST", sender: { channel: "agents" },
+   * });
+   * // When a signed-in person connects an agent: show `token` once.
+   * const token = crypto.randomToken();
+   * const invite = personalTasks.inviteLink({
+   *   channel: "agents", identity: crypto.hash(token), label: "Backup monitor",
+   * });
+   * ```
+   */
+  sender?: { channel: string };
   stream?: never;
   file?: never;
   /** A handler decides who may call it itself; there is nothing to name. */
@@ -1281,7 +1305,16 @@ interface PersonalTasks {
    * @throws TypeError if the sender is not usable, RangeError if this sender
    *   has asked too often, SecurityError in a turn that may not write.
    */
-  inviteLink(options: { channel: string; identity: string }): LinkInvitation;
+  inviteLink(options: {
+    channel: string;
+    identity: string;
+    /**
+     * What the person is shown for this sender on the consent page and their
+     * account page, in place of the identity: for a token's digest, the name
+     * of what holds the token. Up to 80 characters; display only.
+     */
+    label?: string;
+  }): LinkInvitation;
 
   /**
    * Declare, or replace, this person's schedule under `spec.key`: work that
@@ -1408,6 +1441,7 @@ interface LinkInvitation {
   linkUrl: string;
   channel: string;
   identity: string;
+  label: string | null;
   /** How long it stays usable. */
   expiresInMinutes: number;
 }

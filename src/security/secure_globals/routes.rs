@@ -12,8 +12,15 @@ pub(super) const ROUTE_PRELUDE: &str = include_str!("../../../assets/route_prelu
 /// What a registered path leads to.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum RouteTarget {
-    /// A script function, called for one HTTP method.
-    Handler { name: String, method: String },
+    /// A script function, called for one HTTP method. `sender` names the
+    /// channel whose linked senders call it with a bearer token, in which
+    /// case the engine verifies the token and runs the handler as the person
+    /// it is linked to; see [`crate::delegation::resolve_sender_request`].
+    Handler {
+        name: String,
+        method: String,
+        sender: Option<String>,
+    },
     /// A server-sent event stream the engine holds open. `authorize` names
     /// the function that decides who may connect.
     Stream { authorize: Option<String> },
@@ -39,8 +46,9 @@ pub(super) struct RouteSpec {
 /// The keys a spec may carry. Anything else is refused rather than ignored,
 /// since a misspelt `authorize` that was silently dropped would publish the
 /// file it was meant to guard.
-pub(super) const ROUTE_SPEC_KEYS: [&str; 10] = [
+pub(super) const ROUTE_SPEC_KEYS: [&str; 11] = [
     "handler",
+    "sender",
     "stream",
     "file",
     "method",
@@ -102,6 +110,7 @@ pub(super) fn parse_route_spec(value: &serde_json::Value) -> Result<RouteSpec, S
     let parameters = object.get("parameters").filter(|v| !v.is_null()).cloned();
     let request_body = object.get("requestBody").filter(|v| !v.is_null()).cloned();
     let method = text("method")?;
+    let sender = parse_sender(object.get("sender"))?;
 
     let target = if let Some(name) = handler {
         // The handler *is* a handler route's authorization: it runs as the
@@ -118,8 +127,14 @@ pub(super) fn parse_route_spec(value: &serde_json::Value) -> Result<RouteSpec, S
         RouteTarget::Handler {
             name,
             method: method.unwrap_or_else(|| "GET".to_string()),
+            sender,
         }
     } else {
+        // A stream or a file is answered by the engine without running a
+        // handler as anyone, so there is nobody for a sender to act as.
+        if sender.is_some() {
+            return Err("'sender' is for handler routes".to_string());
+        }
         if method.is_some() {
             return Err("'method' is for handler routes; streams and files answer GET".to_string());
         }
@@ -153,6 +168,30 @@ pub(super) fn parse_route_spec(value: &serde_json::Value) -> Result<RouteSpec, S
         parameters,
         request_body,
     })
+}
+
+/// Read `sender: { channel }`: the channel, folded as a link's channel is, so
+/// the route and the links it resolves against compare equal.
+fn parse_sender(value: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+    let object = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(object)) => object,
+        Some(_) => return Err("'sender' is an object: { channel }".to_string()),
+    };
+    if let Some(unknown) = object.keys().find(|key| key.as_str() != "channel") {
+        return Err(format!(
+            "unknown 'sender' key '{}' (expected channel)",
+            unknown
+        ));
+    }
+    let channel = object
+        .get("channel")
+        .and_then(|value| value.as_str())
+        .ok_or("'sender.channel' must be a string")?;
+    // The identity is checked per request; only the channel is known here.
+    crate::delegation::normalize_channel(channel, "-")
+        .map(|(channel, _)| Some(channel))
+        .map_err(|refusal| format!("'sender.channel' is not usable: {}", refusal))
 }
 
 /// A function a registration names must be one a script can define.
@@ -257,7 +296,11 @@ impl RouteRegistrar {
         } = spec;
 
         let (mut meta, method) = match target {
-            RouteTarget::Handler { name, method } => {
+            RouteTarget::Handler {
+                name,
+                method,
+                sender,
+            } => {
                 let Some(record) = self.record.as_ref() else {
                     return Ok(Registered::Refused(registration_inactive(
                         REGISTER_ROUTE,
@@ -273,6 +316,7 @@ impl RouteRegistrar {
                     return Ok(Registered::Refused(collision.reason()));
                 }
                 let mut meta = repository::RouteMetadata::simple(name);
+                meta.sender = sender;
                 meta.summary = summary;
                 meta.description = description;
                 meta.tags = tags;
@@ -584,7 +628,7 @@ impl SecureGlobalContext {
                     }
                 };
                 let attempted = match &spec.target {
-                    RouteTarget::Handler { name, method } => {
+                    RouteTarget::Handler { name, method, .. } => {
                         CollectedRegistration::new(RegistrationKind::Route, path.clone())
                             .with_method(method.clone())
                             .with_handler(name.clone())
@@ -718,7 +762,8 @@ mod route_spec_tests {
             spec.target,
             RouteTarget::Handler {
                 name: "getThing".to_string(),
-                method: "GET".to_string()
+                method: "GET".to_string(),
+                sender: None,
             }
         );
         assert_eq!(spec.summary.as_deref(), Some("One thing"));
@@ -743,6 +788,24 @@ mod route_spec_tests {
             RouteTarget::File {
                 path: "public/a.css".to_string(),
                 authorize: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_handler_names_its_sender_channel_folded() {
+        let spec = parse_route_spec(&json!({
+            "handler": "postCards",
+            "method": "POST",
+            "sender": { "channel": "DQ-API" },
+        }))
+        .expect("a sender spec should parse");
+        assert_eq!(
+            spec.target,
+            RouteTarget::Handler {
+                name: "postCards".to_string(),
+                method: "POST".to_string(),
+                sender: Some("dq-api".to_string()),
             }
         );
     }
@@ -781,6 +844,22 @@ mod route_spec_tests {
                 "tags that are not an array",
             ),
             (json!("h"), "not an object"),
+            (
+                json!({ "stream": true, "sender": { "channel": "api" } }),
+                "a sender on a stream",
+            ),
+            (
+                json!({ "handler": "h", "sender": "api" }),
+                "a sender that is not an object",
+            ),
+            (
+                json!({ "handler": "h", "sender": { "channel": "" } }),
+                "an empty channel",
+            ),
+            (
+                json!({ "handler": "h", "sender": { "channel": "api", "identity": "x" } }),
+                "a sender naming its identity",
+            ),
         ] {
             assert!(parse_route_spec(&spec).is_err(), "should refuse {}", why);
         }

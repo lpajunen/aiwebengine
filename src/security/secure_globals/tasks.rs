@@ -814,6 +814,25 @@ impl SecureGlobalContext {
                     Ok(pair) => pair,
                     Err(message) => return Ok(host_failure("TypeError", &message)),
                 };
+                let label = match options.get("label") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(label)) => Some(label.clone()),
+                    Some(_) => {
+                        return Ok(host_failure(
+                            "TypeError",
+                            "personalTasks.inviteLink: 'label' must be a string",
+                        ));
+                    }
+                };
+                let label = match crate::delegation::normalize_label(label.as_deref()) {
+                    Ok(label) => label,
+                    Err(refusal) => {
+                        return Ok(host_failure(
+                            "TypeError",
+                            &format!("personalTasks.inviteLink: {}", refusal),
+                        ));
+                    }
+                };
 
                 // Minting is inbound-triggered and writes, so it spends the
                 // same budget a trigger does. Without it a stranger could
@@ -828,11 +847,13 @@ impl SecureGlobalContext {
                     &script_uri_invite,
                     &channel,
                     &identity,
+                    label.as_deref(),
                 )) {
                     Ok(url) => Ok(host_ok(serde_json::json!({
                         "linkUrl": url,
                         "channel": channel,
                         "identity": identity,
+                        "label": label,
                         "expiresInMinutes": crate::delegation::LINK_TOKEN_MINUTES,
                     }))),
                     Err(refusal) => Ok(host_failure(

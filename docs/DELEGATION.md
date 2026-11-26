@@ -217,7 +217,51 @@ sender straight from an unauthenticated body is a way for anyone who can reach
 the route to start that person's agent.
 
 This is said here rather than papered over, because it is the one part of the
-chain the engine does not hold.
+chain the engine does not hold — for a webhook. A sender that carries its own
+credential is the exception, below.
+
+### A sender with a token of its own: `sender` routes
+
+Software a person connects — an agent running somewhere else, a `curl` in a
+cron job — has no chat to reply into and no signature scheme, but it can hold
+a token. A route registered with `sender` lets it call in as that person, and
+here the engine does verify the sender:
+
+```javascript
+routeRegistry.registerRoute("/api/cards", {
+  handler: "postCards",
+  method: "POST",
+  sender: { channel: "agents" },
+});
+
+// A signed-in person connects an agent. The token is shown to them once and
+// never stored; its digest is the sender's identity.
+const token = crypto.randomToken();
+const invite = personalTasks.inviteLink({
+  channel: "agents",
+  identity: crypto.hash(token),
+  label: "Backup monitor",
+});
+```
+
+On every request the engine reads `Authorization: Bearer <token>`, hashes it
+(SHA-256, hex — what `crypto.hash` answers) and resolves that identity on the
+route's channel and script. It then requires a live grant, and runs the
+handler with the context a delegated task of that person's gets: capped at
+authenticated, narrowed to the granted scopes. Anything short of that is
+answered 401 before the script runs, with the same words for a wrong token
+and a missing link. A session on the request is not consulted, so a cookie
+neither stands in for a token nor changes who one acts as, and a page on
+another origin has nothing to ride.
+
+Minting the invitation in the person's own signed-in request is what proves
+ownership here: the token is shown only to them, and the link only to them.
+The **label** is what the consent page and `/auth/account` show in place of
+sixty-four hex characters.
+
+Requests spend `RateLimitKey::SenderRequest` — a hundred and twenty, then two
+a second, per link. Looser than a trigger, because the caller proved it holds
+the person's token.
 
 ### The rules around a link
 
@@ -240,7 +284,8 @@ senders look like one.
 
 **Consent is one decision.** The invitation resolves at `/auth/delegate`,
 which shows "it will also be able to start work for you when _12345_ messages
-it on _telegram_" beside the scopes. The person approves the app, the scopes
+it on _telegram_" (or names the label, when the invitation has one) beside the
+scopes. The person approves the app, the scopes
 and the trigger together, rather than being asked a second question whose
 stakes they have no way to judge.
 

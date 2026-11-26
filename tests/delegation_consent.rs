@@ -84,7 +84,7 @@ async fn opening_an_invitation_and_consenting_links_the_sender() {
 
     let script = "test://consent/telegram-bot";
     repository::upsert_script(script, "function work() {}").expect("script should store");
-    let invitation = aiwebengine::delegation::invite_link(script, "telegram", "12345")
+    let invitation = aiwebengine::delegation::invite_link(script, "telegram", "12345", None)
         .await
         .expect("a script mints this in reply to a message");
 
@@ -153,7 +153,7 @@ async fn a_signed_out_visitor_keeps_the_invitation_through_signing_in() {
 
     let script = "test://consent/signed-out";
     repository::upsert_script(script, "function work() {}").expect("script should store");
-    let invitation = aiwebengine::delegation::invite_link(script, "telegram", "12345")
+    let invitation = aiwebengine::delegation::invite_link(script, "telegram", "12345", None)
         .await
         .expect("minted");
 
@@ -199,7 +199,7 @@ async fn an_invitation_cannot_be_redeemed_against_another_script() {
     repository::upsert_script(minted_by, "function work() {}").expect("script should store");
     let target = "test://consent/theirs";
     repository::upsert_script(target, "function work() {}").expect("script should store");
-    let invitation = aiwebengine::delegation::invite_link(minted_by, "telegram", "12345")
+    let invitation = aiwebengine::delegation::invite_link(minted_by, "telegram", "12345", None)
         .await
         .expect("minted");
 

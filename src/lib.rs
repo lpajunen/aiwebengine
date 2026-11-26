@@ -18,7 +18,7 @@ extern crate self as aiwebengine;
 /// prelude, or the shape of an operation `engine.call` reaches. A repository
 /// names the day it needs in `.aiwebengine-requires`, and an engine older than
 /// that refuses to pull it. Move it to the day of any such change.
-pub const SCRIPT_API: &str = "2026-11-16";
+pub const SCRIPT_API: &str = "2026-11-26";
 
 pub mod bytecode;
 pub mod config;
@@ -2074,6 +2074,86 @@ async fn setup_routes(
 }
 
 /// Handle dynamic requests by routing to registered JavaScript handlers
+/// Verify a request to a `sender` route and work out who it acts as, or
+/// answer the refusal. See [`delegation::resolve_sender_request`].
+///
+/// The refusals are deliberately coarse: a wrong token and one nobody linked
+/// read the same, so the route says nothing about which tokens exist.
+async fn authorize_sender_request(
+    script_uri: &str,
+    channel: &str,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+    method: &str,
+    request_id: &str,
+) -> Result<delegation::Delegated, Box<Response>> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            let (scheme, token) = value.trim().split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        });
+
+    let refuse = |code: error::ErrorCode, message: String| {
+        error_to_response(
+            error::ErrorResponseBuilder::new(code, message)
+                .path(path)
+                .method(method)
+                .request_id(request_id)
+                .build(),
+        )
+    };
+
+    let (delegated, identity) =
+        match delegation::resolve_sender_request(script_uri, channel, token).await {
+            Ok(resolved) => resolved,
+            Err(delegation::SenderRefusal::Unavailable) => {
+                return Err(Box::new(refuse(
+                    error::ErrorCode::ServiceUnavailable,
+                    delegation::SenderRefusal::Unavailable.to_string(),
+                )));
+            }
+            Err(refusal) => {
+                warn!(
+                    "[{}] {} {}: sender refused: {}",
+                    request_id, method, path, refusal
+                );
+                let mut response = refuse(error::ErrorCode::Unauthorized, refusal.to_string());
+                response.headers_mut().insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Bearer"),
+                );
+                return Err(Box::new(response));
+            }
+        };
+
+    // Spent once the sender is known, so a stranger guessing at tokens
+    // cannot drain a linked sender's budget.
+    if let Some(limiter) = security::rate_limiting::shared() {
+        let key = security::rate_limiting::RateLimitKey::SenderRequest(format!(
+            "{}:{}:{}",
+            script_uri, channel, identity
+        ));
+        let result = limiter.check_rate_limit(key, 1).await;
+        if !result.allowed {
+            let mut response = refuse(
+                error::ErrorCode::TooManyRequests,
+                "this sender has made too many requests too quickly".to_string(),
+            );
+            let seconds = result.retry_after.unwrap_or(1.0).ceil().max(1.0) as u64;
+            if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+            return Err(Box::new(response));
+        }
+    }
+
+    Ok(delegated)
+}
+
 async fn handle_dynamic_request(
     req: Request<Body>,
     _auth_enabled: bool,
@@ -2122,96 +2202,105 @@ async fn handle_dynamic_request(
         }
     };
 
-    let (owner_uri, handler_name, route_pattern, route_params, strip_body) = match route_lookup {
-        // A file route: the engine sends the bytes itself. One lookup decides
-        // between this and a handler, where three registries were consulted
-        // in sequence before it.
-        route_index::RouteLookup::Handler {
-            script_uri,
-            kind: repository::RouteKind::File,
-            file,
-            authorize,
-            params,
-            strip_body,
-            ..
-        } => {
-            return serve_route_file(
-                &script_uri,
-                file.as_deref().unwrap_or_default(),
-                authorize.as_deref(),
-                &path,
-                &params,
+    let (owner_uri, handler_name, route_pattern, route_params, strip_body, sender) =
+        match route_lookup {
+            // A file route: the engine sends the bytes itself. One lookup decides
+            // between this and a handler, where three registries were consulted
+            // in sequence before it.
+            route_index::RouteLookup::Handler {
+                script_uri,
+                kind: repository::RouteKind::File,
+                file,
+                authorize,
+                params,
                 strip_body,
-                req.uri().query().unwrap_or_default(),
-                req.extensions().get::<auth::AuthUser>(),
-            )
-            .await;
-        }
-        // A stream route: the engine holds the connection open. Found by the
-        // same lookup as everything else, which is what gives a stream
-        // `:param` — `/orders/:id/events` was not expressible while streams
-        // were matched by an exact-match registry of their own.
-        route_index::RouteLookup::Handler {
-            kind: repository::RouteKind::Stream,
-            script_uri,
-            authorize,
-            params,
-            ..
-        } => {
-            return handle_stream_request(
-                req,
-                Some(StreamRoute {
-                    script_uri,
-                    authorize,
-                    params,
-                }),
-            )
-            .await;
-        }
-        route_index::RouteLookup::Handler {
-            script_uri,
-            handler_name,
-            pattern,
-            params,
-            strip_body,
-            ..
-        } => (script_uri, handler_name, pattern, params, strip_body),
-        no_handler => {
-            // Extract request ID from extensions
-            let request_id = req
-                .extensions()
-                .get::<middleware::RequestId>()
-                .map(|rid| rid.0.clone())
-                .unwrap_or_else(|| "unknown".to_string());
-
-            if matches!(no_handler, route_index::RouteLookup::MethodNotAllowed) {
-                warn!(
-                    "[{}] ⚠️  Method not allowed: {} {} (path exists but method not registered)",
-                    request_id, request_method, path
-                );
-                return error_to_response(error::errors::method_not_allowed(
+                ..
+            } => {
+                return serve_route_file(
+                    &script_uri,
+                    file.as_deref().unwrap_or_default(),
+                    authorize.as_deref(),
                     &path,
-                    &request_method,
-                    &request_id,
-                ));
-            } else if path == "/favicon.ico" && request_method == "GET" {
-                // No script claimed /favicon.ico — serve the engine default.
-                return engine_api::favicon_route().await;
-            } else if path == "/" && request_method == "GET" {
-                info!(
-                    "[{}] 🔄 Redirecting root path to /engine/installed for bootstrapping",
-                    request_id
-                );
-                return Redirect::temporary("/engine/installed").into_response();
-            } else {
-                warn!(
-                    "[{}] ⚠️  Route not found: {} {} (no handler registered for this path)",
-                    request_id, request_method, path
-                );
-                return error_to_response(error::errors::not_found(&path, &request_id));
+                    &params,
+                    strip_body,
+                    req.uri().query().unwrap_or_default(),
+                    req.extensions().get::<auth::AuthUser>(),
+                )
+                .await;
             }
-        }
-    };
+            // A stream route: the engine holds the connection open. Found by the
+            // same lookup as everything else, which is what gives a stream
+            // `:param` — `/orders/:id/events` was not expressible while streams
+            // were matched by an exact-match registry of their own.
+            route_index::RouteLookup::Handler {
+                kind: repository::RouteKind::Stream,
+                script_uri,
+                authorize,
+                params,
+                ..
+            } => {
+                return handle_stream_request(
+                    req,
+                    Some(StreamRoute {
+                        script_uri,
+                        authorize,
+                        params,
+                    }),
+                )
+                .await;
+            }
+            route_index::RouteLookup::Handler {
+                script_uri,
+                handler_name,
+                pattern,
+                params,
+                strip_body,
+                sender,
+                ..
+            } => (
+                script_uri,
+                handler_name,
+                pattern,
+                params,
+                strip_body,
+                sender,
+            ),
+            no_handler => {
+                // Extract request ID from extensions
+                let request_id = req
+                    .extensions()
+                    .get::<middleware::RequestId>()
+                    .map(|rid| rid.0.clone())
+                    .unwrap_or_else(|| "unknown".to_string());
+
+                if matches!(no_handler, route_index::RouteLookup::MethodNotAllowed) {
+                    warn!(
+                        "[{}] ⚠️  Method not allowed: {} {} (path exists but method not registered)",
+                        request_id, request_method, path
+                    );
+                    return error_to_response(error::errors::method_not_allowed(
+                        &path,
+                        &request_method,
+                        &request_id,
+                    ));
+                } else if path == "/favicon.ico" && request_method == "GET" {
+                    // No script claimed /favicon.ico — serve the engine default.
+                    return engine_api::favicon_route().await;
+                } else if path == "/" && request_method == "GET" {
+                    info!(
+                        "[{}] 🔄 Redirecting root path to /engine/installed for bootstrapping",
+                        request_id
+                    );
+                    return Redirect::temporary("/engine/installed").into_response();
+                } else {
+                    warn!(
+                        "[{}] ⚠️  Route not found: {} {} (no handler registered for this path)",
+                        request_id, request_method, path
+                    );
+                    return error_to_response(error::errors::not_found(&path, &request_id));
+                }
+            }
+        };
 
     let owner_uri_cl = owner_uri.clone();
     let handler_cl = handler_name.clone();
@@ -2238,8 +2327,35 @@ async fn handle_dynamic_request(
         .map(|rid| rid.0.clone())
         .unwrap_or_else(|| "unknown".to_string());
 
+    // A `sender` route is called by a linked sender's own software, never by
+    // a browser: the bearer token is the whole of its credential, checked
+    // here before any of the script runs, and a session the request may also
+    // carry is not consulted. With no session there is nothing a page on
+    // another origin could ride, so the cross-origin check below has nothing
+    // to protect.
+    let sender_run = match sender.as_deref() {
+        Some(channel) => match authorize_sender_request(
+            &owner_uri,
+            channel,
+            req.headers(),
+            &path,
+            &request_method,
+            &request_id,
+        )
+        .await
+        {
+            Ok(delegated) => Some(delegated),
+            Err(refusal) => return *refusal,
+        },
+        None => None,
+    };
+
     // Extract authentication context from middleware
-    let auth_user = req.extensions().get::<auth::AuthUser>().cloned();
+    let auth_user = if sender_run.is_some() {
+        None
+    } else {
+        req.extensions().get::<auth::AuthUser>().cloned()
+    };
 
     if let Some(ref user) = auth_user {
         info!(
@@ -2410,7 +2526,10 @@ async fn handle_dynamic_request(
             route_pattern: Some(route_pattern_worker.clone()),
         };
 
-        js_engine::execute_script_for_request_secure(params)
+        match &sender_run {
+            Some(delegated) => js_engine::execute_script_for_sender_request(params, delegated),
+            None => js_engine::execute_script_for_request_secure(params),
+        }
     };
 
     // What the engine itself writes about this request belongs with what the

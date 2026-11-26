@@ -155,6 +155,14 @@ pub enum RateLimitKey {
     /// this way at least keeps the damage to the one channel rather than
     /// stopping every other way that person's agent runs.
     ChannelTrigger(String),
+    /// Requests to a `sender` route, per link.
+    ///
+    /// The caller here proved it holds the token the person linked, so unlike
+    /// [`Self::ChannelTrigger`] the spender is the person's own software, not
+    /// whoever can reach a webhook. It is still keyed by the link, so one
+    /// connected agent stuck in a loop stops itself and not every other way
+    /// that person's solution is used.
+    SenderRequest(String),
     /// Engine operations that change something, by one account.
     ///
     /// Every write through the operation table — `write_file`, `deploy_script`,
@@ -194,6 +202,7 @@ impl RateLimitKey {
             RateLimitKey::ClientRegistration(ip) => format!("client_registration:{}", ip),
             RateLimitKey::GitSync(user) => format!("git_sync:{}", user),
             RateLimitKey::ChannelTrigger(binding) => format!("channel_trigger:{}", binding),
+            RateLimitKey::SenderRequest(binding) => format!("sender_request:{}", binding),
             RateLimitKey::Operation(user) => format!("operation:{}", user),
             RateLimitKey::Script {
                 script,
@@ -350,6 +359,22 @@ impl RateLimiter {
             RateLimitConfig {
                 max_tokens: 30,
                 refill_rate: 1.0 / 30.0,
+                window_duration: Duration::hours(1),
+                burst_allowance: 0,
+                enabled: true,
+            },
+        );
+
+        // Requests from one linked sender's own credential. A hundred and
+        // twenty to start with, then two a second: an agent posting a batch
+        // of cards or polling for answers stays inside it, and one stuck in
+        // a loop is held to a rate the engine shrugs off. Looser than a
+        // trigger, because the caller proved it is the person's software.
+        configs.insert(
+            "sender_request".to_string(),
+            RateLimitConfig {
+                max_tokens: 120,
+                refill_rate: 2.0,
                 window_duration: Duration::hours(1),
                 burst_allowance: 0,
                 enabled: true,
@@ -621,6 +646,7 @@ impl RateLimiter {
             RateLimitKey::ClientRegistration(_) => "client_registration",
             RateLimitKey::GitSync(_) => "git_sync",
             RateLimitKey::ChannelTrigger(_) => "channel_trigger",
+            RateLimitKey::SenderRequest(_) => "sender_request",
             RateLimitKey::Operation(_) => "operation",
             // Sized by the script on every call; see `consume_script_budget`.
             RateLimitKey::Script { .. } => "script",

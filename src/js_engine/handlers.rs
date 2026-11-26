@@ -230,7 +230,43 @@ pub(super) fn call_global_function<'js>(
 
 /// Runs the handler a route names for one HTTP request, as whoever made it.
 pub fn execute_script_for_request_secure(
+    params: RequestExecutionParams,
+) -> Result<JsHttpResponse, String> {
+    let principal = Principal::Caller(params.user_context.clone());
+    execute_request(params, principal)
+}
+
+/// Runs a `sender` route's handler for a request the engine verified as a
+/// linked sender's: as the person the sender is linked to, with exactly what
+/// their grant reaches — the principal a delegated task of theirs gets.
+///
+/// `params.user_context` and `params.auth_context` are replaced by the
+/// delegated ones, so nothing the caller of this built can widen it.
+pub fn execute_script_for_sender_request(
     mut params: RequestExecutionParams,
+    delegated: &crate::delegation::Delegated,
+) -> Result<JsHttpResponse, String> {
+    params.user_context = delegated.user_context.clone();
+    // `isAdmin`/`isEditor` are false whatever the person holds, as in a
+    // delegated task: the tier is capped at what an ordinary request has.
+    params.auth_context = Some(crate::auth::JsAuthContext::authenticated(
+        delegated.user_id().to_string(),
+        delegated.email.clone(),
+        delegated.name.clone(),
+        "delegation".to_string(),
+        false,
+        false,
+    ));
+    let principal = Principal::Delegated {
+        user: delegated.user_context.clone(),
+        scopes: delegated.grant.scopes.clone(),
+    };
+    execute_request(params, principal)
+}
+
+fn execute_request(
+    mut params: RequestExecutionParams,
+    principal: Principal,
 ) -> Result<JsHttpResponse, String> {
     let script_uri_owned = params.script_uri.clone();
     let auth_context = params.auth_context.clone(); // Clone for later use
@@ -264,7 +300,7 @@ pub fn execute_script_for_request_secure(
         Budget::Request,
         GlobalSecurityConfig {
             client_ip: crate::security::client_ip::from_header_snapshot(&params.headers),
-            ..GlobalSecurityConfig::new(Principal::Caller(params.user_context.clone()), log_context)
+            ..GlobalSecurityConfig::new(principal, log_context)
         },
     )?;
     let PreparePhases {

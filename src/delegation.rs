@@ -609,6 +609,20 @@ pub async fn revoke_all(user_id: &str) -> Result<u64, sqlx::Error> {
 /// cap is about what is worth storing rather than about safety.
 const MAX_CHANNEL_CHARS: usize = 64;
 const MAX_IDENTITY_CHARS: usize = 256;
+/// The longest a sender's label may be. Display only, so this is about what
+/// fits on a page.
+const MAX_LABEL_CHARS: usize = 80;
+
+/// A label as stored: trimmed, `None` when empty, refused when too long.
+pub fn normalize_label(label: Option<&str>) -> Result<Option<String>, ChannelRefusal> {
+    let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
+        return Ok(None);
+    };
+    if label.chars().count() > MAX_LABEL_CHARS {
+        return Err(ChannelRefusal::Unusable("that label is too long"));
+    }
+    Ok(Some(label.to_string()))
+}
 
 /// A sender that may trigger one person's delegated work on one script.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,6 +631,9 @@ pub struct ChannelIdentity {
     pub script_uri: String,
     pub channel: String,
     pub identity: String,
+    /// What the person is shown in place of the identity, when the script
+    /// named one. Display only.
+    pub label: Option<String>,
     pub granted_at: DateTime<Utc>,
 }
 
@@ -627,7 +644,28 @@ impl ChannelIdentity {
             script_uri: row.get("script_uri"),
             channel: row.get("channel"),
             identity: row.get("identity"),
+            label: row.get("label"),
             granted_at: row.get("granted_at"),
+        }
+    }
+}
+
+/// What an invitation names: the script, the sender, and how to show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invitation {
+    pub script_uri: String,
+    pub channel: String,
+    pub identity: String,
+    pub label: Option<String>,
+}
+
+impl Invitation {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Self {
+        Self {
+            script_uri: row.get("script_uri"),
+            channel: row.get("channel"),
+            identity: row.get("identity"),
+            label: row.get("label"),
         }
     }
 }
@@ -699,8 +737,10 @@ pub async fn bind_channel(
     script_uri: &str,
     channel: &str,
     identity: &str,
+    label: Option<&str>,
 ) -> Result<bool, ChannelRefusal> {
     let (channel, identity) = normalize_channel(channel, identity)?;
+    let label = normalize_label(label)?;
 
     let Some(db) = crate::database::get_global_database() else {
         return Err(ChannelRefusal::Unusable("the engine has no database"));
@@ -711,8 +751,8 @@ pub async fn bind_channel(
     // takeover this is meant to refuse.
     let inserted = sqlx::query(
         r#"
-        INSERT INTO script_channel_identities (user_id, script_uri, channel, identity)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO script_channel_identities (user_id, script_uri, channel, identity, label)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (script_uri, channel, identity) DO NOTHING
         "#,
     )
@@ -720,6 +760,7 @@ pub async fn bind_channel(
     .bind(script_uri)
     .bind(&channel)
     .bind(&identity)
+    .bind(&label)
     .execute(db.pool())
     .await
     .map_err(|e| {
@@ -778,7 +819,7 @@ pub async fn list_channels_for_user(user_id: &str) -> Result<Vec<ChannelIdentity
 
     let rows = sqlx::query(
         r#"
-        SELECT user_id, script_uri, channel, identity, granted_at
+        SELECT user_id, script_uri, channel, identity, label, granted_at
         FROM script_channel_identities
         WHERE user_id = $1
         ORDER BY granted_at DESC
@@ -867,8 +908,10 @@ pub async fn invite_link(
     script_uri: &str,
     channel: &str,
     identity: &str,
+    label: Option<&str>,
 ) -> Result<String, ChannelRefusal> {
     let (channel, identity) = normalize_channel(channel, identity)?;
+    let label = normalize_label(label)?;
 
     let Some(db) = crate::database::get_global_database() else {
         return Err(ChannelRefusal::Unusable("the engine has no database"));
@@ -908,14 +951,15 @@ pub async fn invite_link(
     sqlx::query(
         r#"
         INSERT INTO script_channel_link_tokens
-            (token_hash, script_uri, channel, identity, expires_at)
-        VALUES ($1, $2, $3, $4, $5)
+            (token_hash, script_uri, channel, identity, label, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(hash_link_token(&token))
     .bind(script_uri)
     .bind(&channel)
     .bind(&identity)
+    .bind(&label)
     .bind(expires_at)
     .execute(&mut *tx)
     .await
@@ -938,12 +982,12 @@ pub async fn invite_link(
 /// to link. Reading must not spend: a page that consumed the token on display
 /// would break the sign-in redirect, the back button and the reload, all of
 /// which happen before anybody has agreed to anything.
-pub async fn peek_invite(token: &str) -> Option<(String, String, String)> {
+pub async fn peek_invite(token: &str) -> Option<Invitation> {
     let db = crate::database::get_global_database()?;
 
     let row = sqlx::query(
         r#"
-        SELECT script_uri, channel, identity
+        SELECT script_uri, channel, identity, label
         FROM script_channel_link_tokens
         WHERE token_hash = $1 AND expires_at > NOW()
         "#,
@@ -954,25 +998,21 @@ pub async fn peek_invite(token: &str) -> Option<(String, String, String)> {
     .ok()
     .flatten()?;
 
-    Some((
-        row.get("script_uri"),
-        row.get("channel"),
-        row.get("identity"),
-    ))
+    Some(Invitation::from_row(&row))
 }
 
 /// Spend an invitation, answering what it named.
 ///
 /// Single use, and deleted in the statement that reads it, so two browsers
 /// racing on the same link cannot both bind — the second finds nothing.
-pub async fn spend_invite(token: &str) -> Option<(String, String, String)> {
+pub async fn spend_invite(token: &str) -> Option<Invitation> {
     let db = crate::database::get_global_database()?;
 
     let row = sqlx::query(
         r#"
         DELETE FROM script_channel_link_tokens
         WHERE token_hash = $1 AND expires_at > NOW()
-        RETURNING script_uri, channel, identity
+        RETURNING script_uri, channel, identity, label
         "#,
     )
     .bind(hash_link_token(token))
@@ -981,11 +1021,7 @@ pub async fn spend_invite(token: &str) -> Option<(String, String, String)> {
     .ok()
     .flatten()?;
 
-    Some((
-        row.get("script_uri"),
-        row.get("channel"),
-        row.get("identity"),
-    ))
+    Some(Invitation::from_row(&row))
 }
 
 /// Where an invitation sends somebody.
@@ -1090,9 +1126,115 @@ pub async fn resolve(user_id: &str, script_uri: &str) -> Result<Delegated, Refus
     })
 }
 
+// ============================================================================
+// Requests from a linked sender that carries its own credential
+// ============================================================================
+
+/// The identity a sender that authenticates with a bearer token is linked
+/// under: the token's SHA-256, as hex.
+///
+/// It is what `crypto.hash(token)` answers, so a script that hands out a
+/// token links the sender with `personalTasks.inviteLink({ channel, identity:
+/// crypto.hash(token) })` and never stores the token itself. The engine
+/// derives the same value from the request, which is what lets it verify the
+/// sender rather than leaving that to the script: only someone holding the
+/// token can present something that hashes to a linked identity.
+pub fn bearer_identity(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Why a request to a `sender` route was not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderRefusal {
+    /// No `Authorization: Bearer` header, or an empty token.
+    NoToken,
+    /// Nobody has linked a sender with this token on this channel and script.
+    Unlinked,
+    /// The sender is linked, but the person's grant does not hold.
+    Grant(Refusal),
+    /// The link could not be read. Refused, since a lookup that failed is not
+    /// a link.
+    Unavailable,
+}
+
+impl std::fmt::Display for SenderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SenderRefusal::NoToken => {
+                write!(f, "this route takes an `Authorization: Bearer` token")
+            }
+            // The same words whether the token is wrong or was never linked:
+            // which of the two it is, is not the caller's to learn.
+            SenderRefusal::Unlinked => write!(f, "that token is not linked to anyone here"),
+            SenderRefusal::Grant(refusal) => write!(f, "{}", refusal),
+            SenderRefusal::Unavailable => write!(f, "the link could not be checked"),
+        }
+    }
+}
+
+/// Who a request to a route registered with `sender: { channel }` acts as.
+///
+/// The token is the sender's credential and the engine checks it, so a
+/// handler behind such a route never runs for a caller nobody verified. Then
+/// exactly what `personalTasks.enqueueFrom` requires, at the moment of the
+/// request: the sender resolves to a person through a link they consented
+/// to, and that person's grant to this script is live. The context is the
+/// one a delegated task gets from [`resolve`] — capped at authenticated,
+/// narrowed to the granted scopes, roles re-read — so a request through a
+/// linked sender can do no more than the person's background work could.
+///
+/// The identity is returned beside it, for the per-link budget.
+pub async fn resolve_sender_request(
+    script_uri: &str,
+    channel: &str,
+    token: Option<&str>,
+) -> Result<(Delegated, String), SenderRefusal> {
+    let token = token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or(SenderRefusal::NoToken)?;
+    let identity = bearer_identity(token);
+
+    let user_id = match resolve_channel(script_uri, channel, &identity).await {
+        Ok(Some(user_id)) => user_id,
+        Ok(None) => return Err(SenderRefusal::Unlinked),
+        Err(e) => {
+            warn!(script = %script_uri, channel = %channel, error = %e, "Could not read a sender link");
+            return Err(SenderRefusal::Unavailable);
+        }
+    };
+
+    let delegated = resolve(&user_id, script_uri)
+        .await
+        .map_err(SenderRefusal::Grant)?;
+    Ok((delegated, identity))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The value a script computes with `crypto.hash(token)`, so the two
+    /// sides agree on what a token is linked under.
+    #[test]
+    fn a_bearer_identity_is_the_tokens_sha256_in_hex() {
+        assert_eq!(
+            bearer_identity("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_label_is_trimmed_and_bounded() {
+        assert_eq!(normalize_label(None), Ok(None));
+        assert_eq!(normalize_label(Some("  ")), Ok(None));
+        assert_eq!(
+            normalize_label(Some(" Backup monitor ")),
+            Ok(Some("Backup monitor".to_string()))
+        );
+        assert!(normalize_label(Some(&"x".repeat(81))).is_err());
+    }
 
     #[test]
     fn every_scope_round_trips_through_its_name() {

@@ -691,7 +691,7 @@ async fn schedule_from_resolves_the_sender_and_refuses_an_unlinked_one() {
     )
     .expect("script should store");
     granted(&user_id, script_uri).await;
-    delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
 

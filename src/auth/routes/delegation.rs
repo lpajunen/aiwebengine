@@ -63,7 +63,7 @@ pub(super) fn render_delegations(
                     format!(
                         r#"<li>
                     <div>
-                        <span class="aw-row-title">{identity}</span>
+                        <span class="aw-row-title">{title}</span>
                         <span class="aw-row-meta">can start this on {channel}</span>
                     </div>
                     <form method="post" action="/auth/delegations/unlink">
@@ -74,7 +74,9 @@ pub(super) fn render_delegations(
                         <button type="submit" class="aw-button--danger aw-button--small">Unlink</button>
                     </form>
                 </li>"#,
-                        identity = html_escape::encode_text(&link.identity),
+                        title = html_escape::encode_text(
+                            link.label.as_deref().unwrap_or(&link.identity)
+                        ),
                         channel = html_escape::encode_text(&link.channel),
                         identity_value = html_attribute(&link.identity),
                         channel_value = html_attribute(&link.channel),
@@ -259,7 +261,7 @@ pub async fn delegate_page(
     let script = match params.script.clone().filter(|s| !s.trim().is_empty()) {
         Some(named) => named,
         None => match invitation.as_ref() {
-            Some((for_script, _, _)) => for_script.clone(),
+            Some(invitation) => invitation.script_uri.clone(),
             None => {
                 return (StatusCode::BAD_REQUEST, "A script must be named").into_response();
             }
@@ -271,7 +273,7 @@ pub async fn delegate_page(
     // dropped rather than honoured. The token carries its own script
     // precisely so that editing the query string cannot point one at a
     // different solution.
-    let invitation = invitation.filter(|(for_script, _, _)| *for_script == script);
+    let invitation = invitation.filter(|invitation| invitation.script_uri == script);
 
     // Where the person came from, when the page that sent them said: both
     // where "Authorise" lands and where "Not now" goes. Only a path on this
@@ -378,12 +380,14 @@ pub async fn delegate_page(
     // dropped: the person is about to press a button that will not do what
     // the page implies, and "another account has this" is the only useful
     // thing to say.
-    let sender = invitation.map(|(_, channel, identity)| (channel, identity));
+    let sender = invitation;
     let sender_owner = match &sender {
-        Some((channel, identity)) => crate::delegation::resolve_channel(&script, channel, identity)
-            .await
-            .ok()
-            .flatten(),
+        Some(sender) => {
+            crate::delegation::resolve_channel(&script, &sender.channel, &sender.identity)
+                .await
+                .ok()
+                .flatten()
+        }
         None => None,
     };
 
@@ -404,14 +408,25 @@ pub async fn delegate_page(
                 String::new(),
             )
         }
-        Some((channel, identity)) => (
-            format!(
-                r#"<p class="aw-explain">It will also be able to start work for you when
+        Some(sender) => (
+            // A labelled sender is one whose identity means nothing to read —
+            // a token's digest — so the label stands in for it.
+            match sender.label.as_deref() {
+                Some(label) => format!(
+                    r#"<p class="aw-explain">It will also be able to act for you when
+        <strong>{label}</strong> calls it on <strong>{channel}</strong>. Only that sender,
+        and only this app.</p>"#,
+                    label = html_escape::encode_text(label),
+                    channel = html_escape::encode_text(&sender.channel),
+                ),
+                None => format!(
+                    r#"<p class="aw-explain">It will also be able to start work for you when
         <strong>{identity}</strong> messages it on <strong>{channel}</strong>. Only that sender,
         and only this app.</p>"#,
-                identity = html_escape::encode_text(identity),
-                channel = html_escape::encode_text(channel),
-            ),
+                    identity = html_escape::encode_text(&sender.identity),
+                    channel = html_escape::encode_text(&sender.channel),
+                ),
+            },
             format!(
                 r#"<input type="hidden" name="link" value="{link}">"#,
                 link = html_attribute(params.link.as_deref().unwrap_or_default()),
@@ -695,9 +710,15 @@ pub async fn delegate_route(
             // An invitation for a different script than the form names is
             // refused rather than honoured: the token carries its own script
             // precisely so the two cannot be made to disagree.
-            Some((for_script, channel, identity)) if for_script == script => {
-                match crate::delegation::bind_channel(&session.user_id, script, &channel, &identity)
-                    .await
+            Some(invitation) if invitation.script_uri == script => {
+                match crate::delegation::bind_channel(
+                    &session.user_id,
+                    script,
+                    &invitation.channel,
+                    &invitation.identity,
+                    invitation.label.as_deref(),
+                )
+                .await
                 {
                     Ok(_) => true,
                     Err(refusal) => {

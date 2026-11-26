@@ -54,6 +54,11 @@ pub struct RouteMetadata {
     /// the host, which is what a handler that checks nothing also means.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorize: Option<String>,
+    /// For a handler route called by linked senders: the channel they are
+    /// linked on. The engine verifies the bearer token and runs the handler
+    /// as the person the sender is linked to, or refuses before it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +78,7 @@ impl RouteMetadata {
             kind: RouteKind::Handler,
             file: None,
             authorize: None,
+            sender: None,
             summary: None,
             description: None,
             tags: Vec::new(),
@@ -88,6 +94,7 @@ impl RouteMetadata {
             kind: RouteKind::Stream,
             file: None,
             authorize,
+            sender: None,
             summary: None,
             description: None,
             tags: Vec::new(),
@@ -103,6 +110,7 @@ impl RouteMetadata {
             kind: RouteKind::File,
             file: Some(path),
             authorize,
+            sender: None,
             summary: None,
             description: None,
             tags: Vec::new(),

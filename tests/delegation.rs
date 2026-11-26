@@ -761,7 +761,7 @@ async fn a_linked_sender_can_start_work_with_nobody_signed_in() {
     )
     .await
     .expect("granted");
-    delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
 
@@ -830,7 +830,7 @@ async fn a_link_does_not_carry_to_another_script() {
     let other = "test://delegation/link-elsewhere";
     repository::upsert_script(other, "function work() {}").expect("script should store");
 
-    delegation::bind_channel(&user_id, linked, "telegram", "12345")
+    delegation::bind_channel(&user_id, linked, "telegram", "12345", None)
         .await
         .expect("linked");
 
@@ -855,13 +855,13 @@ async fn a_sender_belongs_to_at_most_one_account_per_script() {
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
     assert!(
-        delegation::bind_channel(&first, script_uri, "telegram", "12345")
+        delegation::bind_channel(&first, script_uri, "telegram", "12345", None)
             .await
             .expect("the first claim should be recorded")
     );
 
     assert_eq!(
-        delegation::bind_channel(&second, script_uri, "telegram", "12345")
+        delegation::bind_channel(&second, script_uri, "telegram", "12345", None)
             .await
             .unwrap_err(),
         delegation::ChannelRefusal::TakenByAnother,
@@ -887,12 +887,12 @@ async fn linking_your_own_sender_again_is_not_an_error() {
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
     assert!(
-        delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+        delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
             .await
             .expect("first")
     );
     assert!(
-        !delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+        !delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
             .await
             .expect("second"),
         "nothing new was written, and that is not a failure"
@@ -909,7 +909,7 @@ async fn a_link_is_found_by_a_folded_channel_and_an_exact_sender() {
     let script_uri = "test://delegation/folding";
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
-    delegation::bind_channel(&user_id, script_uri, "Telegram", "U123aBc")
+    delegation::bind_channel(&user_id, script_uri, "Telegram", "U123aBc", None)
         .await
         .expect("linked");
 
@@ -945,7 +945,7 @@ async fn withdrawing_a_grant_unlinks_its_senders() {
     delegation::grant(&user_id, script_uri, &Scope::all(), Duration::days(1))
         .await
         .expect("granted");
-    delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
 
@@ -982,7 +982,7 @@ async fn revoking_everything_unlinks_every_sender() {
         delegation::grant(&user_id, script_uri, &Scope::all(), Duration::days(1))
             .await
             .expect("granted");
-        delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+        delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
             .await
             .expect("linked");
     }
@@ -1010,10 +1010,10 @@ async fn unlinking_a_sender_leaves_the_grant_standing() {
     delegation::grant(&user_id, script_uri, &Scope::all(), Duration::days(1))
         .await
         .expect("granted");
-    delegation::bind_channel(&user_id, script_uri, "telegram", "old")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "old", None)
         .await
         .expect("linked");
-    delegation::bind_channel(&user_id, script_uri, "telegram", "new")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "new", None)
         .await
         .expect("linked");
 
@@ -1057,7 +1057,7 @@ async fn unlinking_is_scoped_to_your_own_links() {
     let script_uri = "test://delegation/link-scoped";
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
-    delegation::bind_channel(&owner, script_uri, "telegram", "12345")
+    delegation::bind_channel(&owner, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
 
@@ -1156,7 +1156,7 @@ async fn a_webhook_with_no_session_reaches_the_person_a_message_came_from() {
     )
     .await
     .expect("granted");
-    delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
 
@@ -1242,7 +1242,7 @@ async fn an_invitation_is_needed_and_is_spent_once() {
     let script_uri = "test://delegation/invitation";
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
-    let url = delegation::invite_link(script_uri, "telegram", "12345")
+    let url = delegation::invite_link(script_uri, "telegram", "12345", None)
         .await
         .expect("minted");
     let token = url
@@ -1255,21 +1255,23 @@ async fn an_invitation_is_needed_and_is_spent_once() {
     for _ in 0..3 {
         assert_eq!(
             delegation::peek_invite(&token).await,
-            Some((
-                script_uri.to_string(),
-                "telegram".to_string(),
-                "12345".to_string()
-            )),
+            Some(delegation::Invitation {
+                script_uri: script_uri.to_string(),
+                channel: "telegram".to_string(),
+                identity: "12345".to_string(),
+                label: None,
+            }),
         );
     }
 
     assert_eq!(
         delegation::spend_invite(&token).await,
-        Some((
-            script_uri.to_string(),
-            "telegram".to_string(),
-            "12345".to_string()
-        )),
+        Some(delegation::Invitation {
+            script_uri: script_uri.to_string(),
+            channel: "telegram".to_string(),
+            identity: "12345".to_string(),
+            label: None,
+        }),
     );
 
     // Single use. A link forwarded on after somebody used it links nothing,
@@ -1296,10 +1298,10 @@ async fn minting_again_replaces_the_link_already_outstanding() {
     let script_uri = "test://delegation/remint";
     repository::upsert_script(script_uri, "function work() {}").expect("script should store");
 
-    let first = delegation::invite_link(script_uri, "telegram", "12345")
+    let first = delegation::invite_link(script_uri, "telegram", "12345", None)
         .await
         .expect("minted");
-    let second = delegation::invite_link(script_uri, "telegram", "12345")
+    let second = delegation::invite_link(script_uri, "telegram", "12345", None)
         .await
         .expect("minted again");
     assert_ne!(first, second, "each invitation is its own secret");
@@ -1327,16 +1329,16 @@ async fn an_invitation_is_bound_to_the_script_that_minted_it() {
     let minted_by = "test://delegation/invite-mine";
     repository::upsert_script(minted_by, "function work() {}").expect("script should store");
 
-    let url = delegation::invite_link(minted_by, "telegram", "12345")
+    let url = delegation::invite_link(minted_by, "telegram", "12345", None)
         .await
         .expect("minted");
     let token = url
         .strip_prefix("/auth/delegate?link=")
         .expect("the URL carries the token");
 
-    let (for_script, _, _) = delegation::peek_invite(token).await.expect("readable");
+    let invitation = delegation::peek_invite(token).await.expect("readable");
     assert_eq!(
-        for_script, minted_by,
+        invitation.script_uri, minted_by,
         "the consent page compares this against the script it is showing"
     );
 }
@@ -1369,7 +1371,7 @@ async fn a_link_without_a_live_grant_starts_nothing() {
     .expect("script should store");
 
     // Linked, and authorised until a minute ago.
-    delegation::bind_channel(&user_id, script_uri, "telegram", "12345")
+    delegation::bind_channel(&user_id, script_uri, "telegram", "12345", None)
         .await
         .expect("linked");
     delegation::grant(&user_id, script_uri, &Scope::all(), Duration::minutes(-1))

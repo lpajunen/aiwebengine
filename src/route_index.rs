@@ -25,6 +25,8 @@ pub enum RouteLookup {
         file: Option<String>,
         /// The function that decides who may read it, where no handler runs.
         authorize: Option<String>,
+        /// For a handler called by linked senders, their channel.
+        sender: Option<String>,
         /// The registered pattern that matched, e.g. `/things/:id`. The caller
         /// has the concrete path already; what it cannot reconstruct is which
         /// registration served it, which is what attributes a request's logs
@@ -54,6 +56,8 @@ struct RouteTarget {
     file: Option<String>,
     /// The function that decides who may read it, where no handler runs.
     authorize: Option<String>,
+    /// For a handler called by linked senders, their channel.
+    sender: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +258,7 @@ fn build_index(metadata: &[repository::ScriptMetadata]) -> IndexInner {
                     kind: route_meta.kind,
                     file: route_meta.file.clone(),
                     authorize: route_meta.authorize.clone(),
+                    sender: route_meta.sender.clone(),
                 };
                 if pattern.ends_with("/*") {
                     inner.patterns.push(PatternRoute {
@@ -590,6 +595,7 @@ fn resolve(index: &IndexInner, host: &str, path: &str, method: &str) -> RouteLoo
             kind,
             file,
             authorize,
+            sender,
             pattern,
             params,
             ..
@@ -601,6 +607,7 @@ fn resolve(index: &IndexInner, host: &str, path: &str, method: &str) -> RouteLoo
             kind,
             file,
             authorize,
+            sender,
             pattern,
             params,
             strip_body: true,
@@ -620,6 +627,7 @@ fn match_index(index: &IndexInner, host: &str, path: &str, method: &str) -> Rout
             kind: target.kind,
             file: target.file.clone(),
             authorize: target.authorize.clone(),
+            sender: target.sender.clone(),
             // An exact registration is its own pattern.
             pattern: path.to_string(),
             params: HashMap::new(),
@@ -648,6 +656,7 @@ fn match_index(index: &IndexInner, host: &str, path: &str, method: &str) -> Rout
             kind: route.target.kind,
             file: route.target.file.clone(),
             authorize: route.target.authorize.clone(),
+            sender: route.target.sender.clone(),
             pattern: route.pattern.clone(),
             params,
             strip_body: false,
@@ -954,6 +963,7 @@ mod tests {
                         kind: route_meta.kind,
                         file: route_meta.file.clone(),
                         authorize: route_meta.authorize.clone(),
+                        sender: route_meta.sender.clone(),
                     };
                     if pattern.split('/').any(|part| part.starts_with(':')) {
                         inner.patterns.push(PatternRoute {
