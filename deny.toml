@@ -15,6 +15,12 @@ ignore = [
   # unsafe-libyaml is unmaintained. It arrives through figment's `yaml` feature,
   # which reads an optional config.yaml; dropping that format removes it.
   { id = "RUSTSEC-2024-0449", reason = "only parses the operator's own config file" },
+  # chrono and chrono-tz are unmaintained, with no fixed version (an
+  # informational notice, not a vulnerability). sqlx, croner and feed-rs depend
+  # on chrono, and croner evaluates schedules in chrono-tz zones, so leaving
+  # them means replacing those too (jiff is the suggested successor).
+  { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained; sqlx, croner and feed-rs depend on it" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained; croner's schedules need its zones" },
 ]
 
 [licenses]
