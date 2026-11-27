@@ -28,7 +28,6 @@ chrono = { version = "0.4", features = ["serde"] }
 lazy_static = "1.4"
 utoipa = { version = "6.0", features = ["chrono"] }
 clap = { version = "4.0", features = ["derive"] }
-toml = "1.0"
 figment = { version = "0.10", features = ["toml", "yaml", "env"] }
 regex = "1.5"
 # Bounded, concurrent caches for the transpile -> bundle -> bytecode
@@ -130,6 +129,7 @@ lto = "thin"
 # Test-only dependencies
 [dev-dependencies]
 jsonschema = "0.61.2"
+toml = "1.0"
 
 # Build-time dependencies (for capturing build metadata)
 [build-dependencies]
