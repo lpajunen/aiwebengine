@@ -258,6 +258,12 @@ pub fn call_init_if_exists(
 /// Like [`call_init_if_exists`], but with an explicit wall-clock budget so init()
 /// can be granted a longer timeout than regular handler execution
 /// (config `javascript.init_timeout_ms`).
+///
+/// The program is built from what the script serves: its pinned revision's
+/// modules when it is pinned, the stored files otherwise. `script_content` is
+/// already the served root, so building its imports from the stored files
+/// would run a pinned root against modules written after it — and a rollback
+/// to a revision whose modules have since broken would fail to start.
 pub fn call_init_if_exists_with_timeout(
     script_uri: &str,
     script_content: &str,
@@ -270,7 +276,7 @@ pub fn call_init_if_exists_with_timeout(
         context,
         timeout_ms,
         None,
-        &crate::source_view::SourceView::Live,
+        &crate::deployments::serving_view(script_uri),
     );
 
     match outcome.error {

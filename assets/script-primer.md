@@ -13,6 +13,8 @@ and JavaScript run as written, in a sandboxed QuickJS runtime.
   that may be MCP resources. Everything else is private.
 - Imports name the file exactly, extension included: `import { total } from "./lib/basket.ts"`.
   `import text from "./skills/faq.md"` gives the file's text.
+  Types import either way, `import type { Card }` or `import { type Card }`, and
+  `export type { Card }` re-exports one.
 - Tests are files named `*.test.ts`.
 
 ## Registering things: `init()`

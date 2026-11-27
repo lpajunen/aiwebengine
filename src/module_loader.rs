@@ -643,6 +643,10 @@ struct TransformedModule {
 }
 
 struct StaticImportPatterns {
+    /// `import type { A } from "…"`, `import type A from "…"` and
+    /// `import type * as A from "…"`: types only, erased with nothing loaded,
+    /// as TypeScript erases them.
+    type_only: Regex,
     default_and_named: Regex,
     named: Regex,
     default: Regex,
@@ -652,6 +656,10 @@ struct StaticImportPatterns {
 impl StaticImportPatterns {
     fn new() -> Self {
         Self {
+            type_only: Regex::new(
+                r#"^\s*import\s+type\s+(?:\{[^}]*\}|\*\s+as\s+[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)\s+from\s+['\"][^'\"]+['\"]\s*;?\s*$"#,
+            )
+            .expect("type-only import regex should compile"),
             default_and_named: Regex::new(
                 r#"^\s*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([^}]*)\}\s+from\s+['\"]([^'\"]+)['\"]\s*;?\s*$"#,
             )
@@ -773,6 +781,10 @@ fn try_rewrite_import_statement(
     generated_imports: &mut Vec<String>,
     dependencies: &mut Vec<String>,
 ) -> Result<bool, ModuleLoaderError> {
+    if import_patterns.type_only.is_match(statement) {
+        return Ok(true);
+    }
+
     if let Some(captures) = import_patterns.default_and_named.captures(statement) {
         let default_binding = captures.get(1).expect("default binding capture").as_str();
         let named_bindings = captures.get(2).expect("named binding capture").as_str();
@@ -933,9 +945,26 @@ fn rewrite_exports(
         .replace_all(&rewritten, "${1}${2} ${3}")
         .to_string();
 
-    let export_type =
-        Regex::new(r"(?m)^(\s*)export\s+type\s+").expect("export type regex should compile");
-    rewritten = export_type.replace_all(&rewritten, "${1}type ").to_string();
+    // `export type { A, B }` and `export type { A } from "…"` name types
+    // only: nothing exists at runtime to export, so the statement goes. Before
+    // the rule below, which would otherwise leave `type { A };` behind.
+    // The line breaks inside a list written over several lines stay, so the
+    // lines after it keep their numbers in an error.
+    let export_type_list = Regex::new(
+        r#"(?m)^[ \t]*export[ \t]+type[ \t]*\{[^}]*\}[ \t]*(?:from[ \t]+['"][^'"]+['"])?[ \t]*;?[ \t]*$"#,
+    )
+    .expect("export type list regex should compile");
+    rewritten = export_type_list
+        .replace_all(&rewritten, |found: &regex::Captures| {
+            "\n".repeat(found[0].matches('\n').count())
+        })
+        .to_string();
+
+    let export_type = Regex::new(r"(?m)^(\s*)export\s+type\s+([A-Za-z_$])")
+        .expect("export type regex should compile");
+    rewritten = export_type
+        .replace_all(&rewritten, "${1}type ${2}")
+        .to_string();
 
     let export_interface = Regex::new(r"(?m)^(\s*)export\s+interface\s+")
         .expect("export interface regex should compile");
@@ -949,7 +978,8 @@ fn rewrite_exports(
         let list = capture.get(1).expect("export list capture").as_str();
         for binding in list.split(',') {
             let trimmed = binding.trim();
-            if trimmed.is_empty() {
+            // `export { type A }` names a type, which has no runtime value.
+            if trimmed.is_empty() || is_inline_type_specifier(trimmed) {
                 continue;
             }
             let mut parts = trimmed.split(" as ").map(str::trim);
@@ -1798,6 +1828,81 @@ export const WORLD_TYPE_FOREST: WorldType = "forest";
         assert_eq!(
             transformed.export_footer,
             vec!["exports.WORLD_TYPE_FOREST = WORLD_TYPE_FOREST;".to_string()]
+        );
+    }
+
+    /// What a module becomes, through the transpiler too: the failures this
+    /// guards against were rewrites that left source oxc could not parse.
+    fn transform_and_transpile(source: &str, path: &str) -> TransformedModule {
+        let transformed =
+            transform_module_source(source, path, false).expect("the module should transform");
+        transpiler::transpile_if_needed(path, &transformed.code).unwrap_or_else(|e| {
+            panic!(
+                "the transformed module should parse: {}\n{}",
+                e, transformed.code
+            )
+        });
+        transformed
+    }
+
+    #[test]
+    fn type_only_imports_are_erased_and_load_nothing() {
+        let transformed = transform_and_transpile(
+            r#"import type { Event } from "./kit.ts";
+import type { Event as KitEvent, Other } from "./kit.ts";
+import type Whole from "./whole.ts";
+import type * as Everything from "./all.ts";
+import type {
+  Spread,
+  Over,
+} from "./lines.ts";
+import type from "./named-type.ts";
+
+export function first(e: KitEvent): Event { return e; }
+"#,
+            "server/rules.ts",
+        );
+
+        assert!(!transformed.code.contains("import"), "{}", transformed.code);
+        assert!(!transformed.code.contains("kit.ts"), "{}", transformed.code);
+        assert_eq!(
+            transformed.dependencies,
+            vec!["server/named-type.ts".to_string()],
+            "a value that happens to be called `type` is still a default import"
+        );
+        assert!(
+            transformed.code.contains(
+                "const type = __asset_module_require__(\"server/named-type.ts\").default;"
+            )
+        );
+    }
+
+    #[test]
+    fn type_only_export_lists_are_erased() {
+        let source = r#"import { type Event } from "./kit.ts";
+export type { Event };
+export type { Other } from "./kit.ts";
+export type {
+  A,
+  B,
+};
+export type Alias = Event;
+export { type Event as Again, value };
+const value = 1;
+"#;
+        let transformed = transform_and_transpile(source, "server/rules.ts");
+
+        assert!(!transformed.code.contains("type {"), "{}", transformed.code);
+        assert!(transformed.code.contains("type Alias = Event;"));
+        assert_eq!(
+            transformed.export_footer,
+            vec!["exports.value = value;".to_string()],
+            "types have no runtime value to export"
+        );
+        assert_eq!(
+            transformed.code.lines().count(),
+            source.lines().count(),
+            "erased lists keep their lines, so later errors keep their numbers"
         );
     }
 

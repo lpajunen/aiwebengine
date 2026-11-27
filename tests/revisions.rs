@@ -2256,3 +2256,73 @@ async fn a_draft_written_beside_a_pinned_stub_is_checked_and_tested_but_not_serv
     assert_eq!(served.status(), 200);
     assert_eq!(served.text().await.expect("body"), "Hello, draft!");
 }
+
+/// Deploying an earlier revision runs that revision, not the files written
+/// since.
+///
+/// The case that matters is the one a rollback is for: head no longer starts.
+/// A module written after the good revision breaks the build, and deploying
+/// the good revision has to build from the modules it had, or there is no way
+/// back short of writing the old files again.
+#[tokio::test(flavor = "multi_thread")]
+async fn deploying_an_earlier_revision_runs_its_own_modules() {
+    let engine = common::AdminServer::start()
+        .await
+        .expect("server failed to start");
+    let client = engine.client();
+    let call = |operation: &'static str, body: serde_json::Value| {
+        let client = client.clone();
+        let url = engine.url(&format!("/engine/{operation}"));
+        async move {
+            let response = client
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .expect("the operation should answer");
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.expect("a JSON answer");
+            (status, body)
+        }
+    };
+    let script = "rollback-modules";
+    let root = "import { rate } from \"./server/rate.ts\";\nfunction init() { rate(); }";
+
+    // A good version: it starts, and its revision is the one to come back to.
+    let (status, body) = call(
+        "write_files",
+        serde_json::json!({
+            "script": script,
+            "content": root,
+            "files": [{ "name": "server/rate.ts", "text": "export function rate(): number { return 1; }" }],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, deployment) = call("get_deployment", serde_json::json!({ "script": script })).await;
+    let good = deployment["head"].as_i64().expect("a revision");
+
+    // Then the same module rewritten so it no longer builds, with a root
+    // that changed beside it.
+    let (status, body) = call(
+        "write_files",
+        serde_json::json!({
+            "script": script,
+            "content": format!("{root}\nrate();"),
+            "files": [{ "name": "server/rate.ts", "text": "export function rate( { return 2; }" }],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = call(
+        "deploy_script",
+        serde_json::json!({ "script": script, "revision": good.to_string() }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["init"]["success"], true,
+        "the good revision's server/rate.ts builds, and it must start: {body}"
+    );
+}
